@@ -1,5 +1,7 @@
 //! Razer 90-byte USB HID Feature Report protocol encoder/decoder.
 
+use crate::model::{DpiPair, DpiStages, MAX_DPI_STAGES};
+
 pub const RAZER_VID: u16 = 0x1532;
 pub const FEATURE_BUF_LEN: usize = 91; // 1-byte Report ID (0x00) + 90-byte Razer Report
 
@@ -12,8 +14,6 @@ pub const STATUS_SUCCESS: u8 = 0x02;
 pub const STATUS_TIMEOUT: u8 = 0x04;
 pub const STATUS_NOT_SUPPORTED: u8 = 0x05;
 
-pub const MIN_DPI: u16 = 100;
-pub const MAX_DPI_STAGES: usize = 5;
 pub const MIN_IDLE_SECS: u16 = 60;
 pub const MAX_IDLE_SECS: u16 = 900;
 pub const MIN_LOW_BAT_RAW: u8 = 0x0C; // ~5%
@@ -119,60 +119,6 @@ pub fn device_display_name(spec: &DeviceSpec) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DpiPair {
-    pub x: u16,
-    pub y: u16,
-}
-
-impl DpiPair {
-    pub fn uniform(v: u16) -> Self {
-        Self { x: v, y: v }
-    }
-
-    pub fn is_linked(&self) -> bool {
-        self.x == self.y
-    }
-
-    pub fn clamped(&self, max_dpi: u16) -> Self {
-        Self {
-            x: self.x.clamp(MIN_DPI, max_dpi),
-            y: self.y.clamp(MIN_DPI, max_dpi),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DpiStages {
-    /// 1-based index into `stages` (`1..=stages.len()`).
-    pub active_stage: u8,
-    pub stages: Vec<DpiPair>,
-}
-
-impl DpiStages {
-    pub fn active_pair(&self) -> Option<DpiPair> {
-        let idx = self.active_stage.checked_sub(1)? as usize;
-        self.stages.get(idx).copied()
-    }
-
-    pub fn normalized(&self, max_dpi: u16) -> Self {
-        let mut stages: Vec<DpiPair> = self
-            .stages
-            .iter()
-            .take(MAX_DPI_STAGES)
-            .map(|p| p.clamped(max_dpi))
-            .collect();
-        if stages.is_empty() {
-            stages.push(DpiPair::uniform(800));
-        }
-        let active_stage = self.active_stage.clamp(1, stages.len() as u8);
-        Self {
-            active_stage,
-            stages,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollingRate {
     Hz125,
     Hz500,
@@ -180,13 +126,20 @@ pub enum PollingRate {
 }
 
 impl PollingRate {
-    pub const ALL: [PollingRate; 3] = [Self::Hz125, Self::Hz500, Self::Hz1000];
-
     pub fn hz(self) -> u16 {
         match self {
             Self::Hz125 => 125,
             Self::Hz500 => 500,
             Self::Hz1000 => 1000,
+        }
+    }
+
+    pub fn from_hz(hz: u16) -> Option<Self> {
+        match hz {
+            125 => Some(Self::Hz125),
+            500 => Some(Self::Hz500),
+            1000 => Some(Self::Hz1000),
+            _ => None,
         }
     }
 
@@ -208,57 +161,7 @@ impl PollingRate {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct MouseSnapshot {
-    pub device_name: String,
-    pub pid: u16,
-    pub max_dpi: u16,
-    pub firmware: String,
-    pub serial: String,
-    pub battery_pct: Option<u8>,
-    pub battery_raw: Option<u8>,
-    pub polling_rate: Option<PollingRate>,
-    pub current_dpi: Option<DpiPair>,
-    pub dpi_stages: Option<DpiStages>,
-    pub idle_secs: Option<u16>,
-    pub low_battery_raw: Option<u8>,
-    pub sleeping: bool,
-}
-
-impl MouseSnapshot {
-    pub fn empty(spec: &DeviceSpec) -> Self {
-        Self {
-            device_name: device_display_name(spec),
-            pid: spec.pid,
-            max_dpi: spec.max_dpi,
-            firmware: String::new(),
-            serial: String::new(),
-            battery_pct: None,
-            battery_raw: None,
-            polling_rate: None,
-            current_dpi: None,
-            dpi_stages: None,
-            idle_secs: None,
-            low_battery_raw: None,
-            sleeping: false,
-        }
-    }
-}
-
 /// Build a 91-byte Windows HID Feature Report buffer (Report ID `0x00` + 90-byte Razer Report).
-///
-/// Layout inside `buf`:
-/// - `buf[0]`    = Report ID (`0x00`)
-/// - `buf[1]`    = status (`0x00`)
-/// - `buf[2]`    = transaction_id
-/// - `buf[3..5]` = remaining_packets (`0x00, 0x00`)
-/// - `buf[5]`    = protocol_type (`0x00`)
-/// - `buf[6]`    = data_size
-/// - `buf[7]`    = command_class
-/// - `buf[8]`    = command_id
-/// - `buf[9..89]` = arguments (80 bytes)
-/// - `buf[89]`   = CRC (XOR of `buf[3..89]`, i.e. report bytes `2..88`)
-/// - `buf[90]`   = reserved (`0x00`)
 pub fn build_feature_report(
     tx_id: u8,
     cmd_class: u8,
@@ -362,7 +265,7 @@ pub fn cmd_get_dpi_stages(tx_id: u8) -> [u8; FEATURE_BUF_LEN] {
 
 /// Build `set_dpi_stages` command (Orochi V2 verified 1-based stage IDs `1..=count`).
 pub fn cmd_set_dpi_stages(tx_id: u8, stages: &DpiStages, max_dpi: u16) -> [u8; FEATURE_BUF_LEN] {
-    let norm = stages.normalized(max_dpi);
+    let norm = stages.normalized(max_dpi, MAX_DPI_STAGES);
     let count = norm.stages.len() as u8;
     let mut args = [0u8; 3 + MAX_DPI_STAGES * 7];
     args[0] = VARSTORE;
@@ -497,11 +400,9 @@ mod tests {
         assert_eq!(req[9], VARSTORE);
         assert_eq!(req[10], 3);
         assert_eq!(req[11], 5);
-        // Check 1-based stage IDs
         for i in 0..5 {
             assert_eq!(req[12 + i * 7], (i + 1) as u8);
         }
-        // Feed back into parser
         let parsed = parse_dpi_stages(&req).expect("should parse stages");
         assert_eq!(parsed, input);
         assert_eq!(req[89], compute_crc(&req));
@@ -539,7 +440,6 @@ mod tests {
         assert_eq!(low_bat_raw_to_pct(0x3F), 25);
         assert_eq!(low_bat_pct_to_raw(5), 0x0D);
         assert_eq!(low_bat_pct_to_raw(25), 0x3F);
-        // Clamp test
         let clamped = cmd_set_low_battery_threshold(0x1F, 0xFF);
         assert_eq!(clamped[9], MAX_LOW_BAT_RAW);
     }

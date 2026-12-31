@@ -1,20 +1,24 @@
 [package]
-name = "razer-lite"
-version = "0.1.0"
+name = "mouse-lite"
+version = "0.2.0"
 edition = "2021"
-description = "Lightweight Razer mouse controller GUI for Windows (Orochi V2 & friends)"
+description = "Lightweight zero-bloat wireless mouse controller GUI for Windows (Razer & Corsair)"
 
 [dependencies]
 eframe = "0.31"
 egui = "0.31"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 windows-sys = { version = "0.52", features = [
     "Win32_Foundation",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

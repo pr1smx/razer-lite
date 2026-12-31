@@ -33,7 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 
-pub const TRAY_WINDOW_CLASS: &str = "RazerLiteTrayClass";
+pub const TRAY_WINDOW_CLASS: &str = "MouseLiteTrayClass";
 const TRAY_ICON_ID: u32 = 1;
 
 const WM_APP_TRAY_CB: u32 = WM_APP + 1;
@@ -52,6 +52,7 @@ pub struct TrayState {
     pub connected: bool,
     pub needs_admin: bool,
     pub sleeping: bool,
+    pub charging: bool,
     pub device_name: String,
     pub battery_pct: Option<u8>,
     pub dpi_text: String,
@@ -126,7 +127,7 @@ impl TrayController {
 
         let thread_shared = Arc::clone(&shared);
         let join = thread::Builder::new()
-            .name("razer-tray".to_string())
+            .name("mouse-tray".to_string())
             .spawn(move || tray_thread_main(thread_shared))
             .expect("failed to spawn tray thread");
 
@@ -188,17 +189,18 @@ fn copy_wide_trunc(dst: &mut [u16], s: &str) {
 
 fn make_tooltip(state: &TrayState) -> String {
     if state.needs_admin {
-        return "Razer Lite\n需要管理员权限才能读取鼠标电量".to_string();
+        return "Mouse Lite\n需要管理员权限才能读取鼠标电量".to_string();
     }
     if !state.connected {
-        return "Razer Lite\n未检测到雷蛇鼠标".to_string();
+        return "Mouse Lite\n未检测到兼容鼠标 (Razer / Corsair)".to_string();
     }
     let name = if state.device_name.is_empty() {
-        "Razer Mouse"
+        "Wireless Mouse"
     } else {
         state.device_name.as_str()
     };
     let bat = match state.battery_pct {
+        Some(p) if state.charging => format!("{}% (充电中)", p),
         Some(p) if state.sleeping => format!("{}% (休眠)", p),
         Some(p) => format!("{}%", p),
         None if state.sleeping => "休眠中".to_string(),
@@ -219,18 +221,19 @@ fn make_menu_header(state: &TrayState) -> String {
         return "需要管理员权限".to_string();
     }
     if !state.connected {
-        return "未检测到雷蛇鼠标".to_string();
+        return "未检测到兼容鼠标".to_string();
     }
     let name = if state.device_name.is_empty() {
-        "Razer Mouse"
+        "Wireless Mouse"
     } else {
         state.device_name.as_str()
     };
-    match (state.battery_pct, state.sleeping) {
-        (Some(p), true) => format!("{} · 电量 {}%（休眠）", name, p),
-        (Some(p), false) => format!("{} · 电量 {}%", name, p),
-        (None, true) => format!("{} · 休眠中", name),
-        (None, false) => format!("{} · 在线", name),
+    match (state.battery_pct, state.charging, state.sleeping) {
+        (Some(p), true, _) => format!("{} · 电量 {}%（充电中）", name, p),
+        (Some(p), false, true) => format!("{} · 电量 {}%（休眠）", name, p),
+        (Some(p), false, false) => format!("{} · 电量 {}%", name, p),
+        (None, _, true) => format!("{} · 休眠中", name),
+        (None, _, false) => format!("{} · 在线", name),
     }
 }
 
@@ -923,6 +926,7 @@ mod tests {
             connected: true,
             needs_admin: false,
             sleeping: false,
+            charging: false,
             device_name: "Razer Orochi V2 (2.4G)".to_string(),
             battery_pct: Some(99),
             dpi_text: "1600 DPI".to_string(),
@@ -931,6 +935,21 @@ mod tests {
         assert_eq!(
             make_tooltip(&s),
             "Razer Orochi V2 (2.4G)\n电量: 99% | 1600 DPI | 1000 Hz"
+        );
+
+        let c = TrayState {
+            connected: true,
+            needs_admin: false,
+            sleeping: false,
+            charging: true,
+            device_name: "Corsair M75 AIR Wireless".to_string(),
+            battery_pct: Some(81),
+            dpi_text: "1200 DPI".to_string(),
+            polling_hz: Some(1000),
+        };
+        assert_eq!(
+            make_tooltip(&c),
+            "Corsair M75 AIR Wireless\n电量: 81% (充电中) | 1200 DPI | 1000 Hz"
         );
     }
 

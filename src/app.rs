@@ -1,41 +1,48 @@
-//! Dark Razer-inspired egui application UI with minimize-to-tray support.
+//! Dark multi-brand egui application UI with minimize-to-tray and GitHub auto-update.
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, CornerRadius, FontId, Layout, Margin, RichText, Stroke, Vec2};
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, ShowWindow, SW_HIDE};
 
-use crate::protocol::{
-    low_bat_raw_to_pct, DpiPair, DpiStages, MouseSnapshot, PollingRate, MAX_DPI_STAGES, MIN_DPI,
+use crate::model::{
+    format_dpi, polling_latency_label, Brand, DeniedDevice, DetectedDevice, DpiPair, DpiStages,
+    MouseSnapshot, MAX_DPI_STAGES, MIN_DPI,
 };
 use crate::tray::TrayController;
+use crate::updater::{
+    self, open_url_in_browser, spawn_check_thread, spawn_download_and_apply_thread, UpdateStatus,
+    CURRENT_VERSION, RELEASES_PAGE_URL,
+};
 use crate::win_mouse::{
     read_win_mouse_settings, set_win_enhance_precision, set_win_mouse_speed, WinMouseSettings,
 };
 use crate::worker::{HidWorker, WorkerCmd};
 use crate::WINDOW_TITLE;
 
-// Color palette
+// Shared neutral palette
 const BG_APP: Color32 = Color32::from_rgb(0x0C, 0x0E, 0x11);
 const BG_CARD: Color32 = Color32::from_rgb(0x15, 0x19, 0x1F);
 const BG_ELEVATED: Color32 = Color32::from_rgb(0x1D, 0x23, 0x2B);
 const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x27, 0x30, 0x3B);
-const RAZER_GREEN: Color32 = Color32::from_rgb(0x44, 0xD6, 0x2C);
-const RAZER_GREEN_DIM: Color32 = Color32::from_rgb(0x21, 0x4A, 0x1C);
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF1, 0xF5, 0xF9);
 const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x94, 0xA3, 0xB8);
 const WARN_AMBER: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
 const DANGER_RED: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
+const INFO_BLUE: Color32 = Color32::from_rgb(0x38, 0xBD, 0xF8);
 
 const DPI_PRESETS: &[u16] = &[400, 800, 1200, 1600, 2400, 3200, 6400];
-const IDLE_PRESETS_MIN: &[u16] = &[1, 3, 5, 10, 15];
+const IDLE_PRESETS_MIN_RAZER: &[u16] = &[1, 3, 5, 10, 15];
+const IDLE_PRESETS_MIN_CORSAIR: &[u16] = &[1, 5, 10, 15, 30, 60];
 const LOW_BAT_PRESETS: &[u8] = &[5, 10, 15, 20, 25];
 
-pub struct RazerLiteApp {
+pub struct MouseLiteApp {
     worker: HidWorker,
     tray: TrayController,
     allow_exit: Arc<AtomicBool>,
@@ -47,6 +54,8 @@ pub struct RazerLiteApp {
     needs_admin: bool,
     busy: bool,
     snapshot: Option<MouseSnapshot>,
+    available_devices: Vec<DetectedDevice>,
+    denied_devices: Vec<DeniedDevice>,
     status_message: String,
     status_is_error: bool,
 
@@ -55,7 +64,7 @@ pub struct RazerLiteApp {
     selected_stage: usize, // 0-based index into draft_stages.stages
     split_xy: bool,
 
-    // Idle time draft (in minutes, 1..=15)
+    // Idle time draft (minutes)
     draft_idle_min: u16,
 
     // Windows pointer settings
@@ -64,9 +73,15 @@ pub struct RazerLiteApp {
 
     // Shared with background worker so 60s polling keeps running while hidden in tray.
     auto_refresh_battery: Arc<AtomicBool>,
+
+    // GitHub Releases auto-updater state
+    update_status: UpdateStatus,
+    update_rx: Option<Receiver<UpdateStatus>>,
+    auto_check_at: Option<Instant>,
+    update_dismissed: bool,
 }
 
-impl RazerLiteApp {
+impl MouseLiteApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_dark_theme(&cc.egui_ctx);
 
@@ -123,7 +138,9 @@ impl RazerLiteApp {
             needs_admin: false,
             busy: true,
             snapshot: None,
-            status_message: "正在搜索雷蛇鼠标...".to_string(),
+            available_devices: Vec::new(),
+            denied_devices: Vec::new(),
+            status_message: "正在搜索兼容鼠标 (Razer / Corsair)...".to_string(),
             status_is_error: false,
             draft_stages: None,
             selected_stage: 0,
@@ -132,7 +149,28 @@ impl RazerLiteApp {
             win_mouse,
             win_mouse_error,
             auto_refresh_battery,
+            update_status: UpdateStatus::Idle,
+            update_rx: None,
+            auto_check_at: Some(Instant::now() + Duration::from_secs(2)),
+            update_dismissed: false,
         }
+    }
+
+    fn active_brand(&self) -> Brand {
+        self.snapshot
+            .as_ref()
+            .map(|s| s.brand)
+            .unwrap_or(Brand::Razer)
+    }
+
+    fn accent(&self) -> Color32 {
+        let (r, g, b) = self.active_brand().accent_rgb();
+        Color32::from_rgb(r, g, b)
+    }
+
+    fn accent_dim(&self) -> Color32 {
+        let (r, g, b) = self.active_brand().accent_dim_rgb();
+        Color32::from_rgb(r, g, b)
     }
 
     fn sync_draft_from_snapshot(&mut self, snap: &MouseSnapshot) {
@@ -143,21 +181,30 @@ impl RazerLiteApp {
             if let Some(p) = hw_stages.stages.get(self.selected_stage) {
                 self.split_xy = !p.is_linked();
             }
+        } else {
+            self.draft_stages = None;
         }
         if let Some(idle_secs) = snap.idle_secs {
-            self.draft_idle_min = ((idle_secs + 30) / 60).clamp(1, 15);
+            self.draft_idle_min =
+                ((idle_secs + 30) / 60).clamp(snap.capabilities.min_idle_min, snap.capabilities.max_idle_min);
         }
     }
 
     fn is_dpi_dirty(&self) -> bool {
-        match (&self.draft_stages, self.snapshot.as_ref().and_then(|s| s.dpi_stages.as_ref())) {
+        match (
+            &self.draft_stages,
+            self.snapshot.as_ref().and_then(|s| s.dpi_stages.as_ref()),
+        ) {
             (Some(draft), Some(hw)) => draft != hw,
             _ => false,
         }
     }
 
     fn max_dpi(&self) -> u16 {
-        self.snapshot.as_ref().map(|s| s.max_dpi).unwrap_or(18_000)
+        self.snapshot
+            .as_ref()
+            .map(|s| s.capabilities.max_dpi)
+            .unwrap_or(18_000)
     }
 
     fn process_worker_events(&mut self) {
@@ -166,6 +213,8 @@ impl RazerLiteApp {
             self.connected = evt.connected;
             self.needs_admin = evt.needs_admin;
             self.busy = evt.busy;
+            self.available_devices = evt.available_devices;
+            self.denied_devices = evt.denied_devices;
             self.status_message = evt.message;
             self.status_is_error = evt.is_error;
             if let Some(snap) = evt.snapshot {
@@ -181,6 +230,75 @@ impl RazerLiteApp {
         }
     }
 
+    fn start_update_check(&mut self, ctx: &egui::Context, manual: bool) {
+        if matches!(
+            self.update_status,
+            UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+        ) {
+            return;
+        }
+        self.auto_check_at = None;
+        self.update_status = UpdateStatus::Checking;
+        if manual {
+            self.update_dismissed = false;
+            self.status_message = "正在检查 GitHub 最新版本...".to_string();
+            self.status_is_error = false;
+        }
+        self.update_rx = Some(spawn_check_thread(ctx.clone()));
+    }
+
+    fn process_updater_events(&mut self, ctx: &egui::Context) {
+        if let Some(at) = self.auto_check_at {
+            if Instant::now() >= at {
+                self.start_update_check(ctx, false);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
+
+        let mut finished = false;
+        let mut restart_now = false;
+        if let Some(ref rx) = self.update_rx {
+            while let Ok(st) = rx.try_recv() {
+                match &st {
+                    UpdateStatus::UpToDate => {
+                        finished = true;
+                        self.status_message = format!("当前已是最新版本 v{}", CURRENT_VERSION);
+                        self.status_is_error = false;
+                    }
+                    UpdateStatus::NoReleaseYet => {
+                        finished = true;
+                    }
+                    UpdateStatus::Available(info) => {
+                        finished = true;
+                        self.update_dismissed = false;
+                        self.status_message = format!("发现新版本 v{}，可在顶部点击更新", info.version);
+                        self.status_is_error = false;
+                    }
+                    UpdateStatus::ReadyToRestart => {
+                        finished = true;
+                        restart_now = true;
+                    }
+                    UpdateStatus::Error(msg) => {
+                        finished = true;
+                        self.status_message = format!("更新检查/下载失败：{}", msg);
+                        self.status_is_error = true;
+                    }
+                    _ => {}
+                }
+                self.update_status = st;
+            }
+        }
+        if finished {
+            self.update_rx = None;
+        }
+        if restart_now {
+            self.allow_exit.store(true, Ordering::SeqCst);
+            self.tray.shutdown();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     fn card<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
         egui::Frame::NONE
             .fill(BG_CARD)
@@ -191,21 +309,154 @@ impl RazerLiteApp {
             .inner
     }
 
+    fn draw_update_banner(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        if self.update_dismissed {
+            return;
+        }
+        match self.update_status.clone() {
+            UpdateStatus::Available(info) => {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(0x13, 0x22, 0x33))
+                    .stroke(Stroke::new(1.0_f32, INFO_BLUE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "发现新版本 v{}（当前 v{}）",
+                                        info.version, CURRENT_VERSION
+                                    ))
+                                    .size(13.5)
+                                    .strong()
+                                    .color(INFO_BLUE),
+                                );
+                                let preview = info
+                                    .notes
+                                    .lines()
+                                    .find(|l| !l.trim().is_empty())
+                                    .unwrap_or("来自 pr1smx/mouse-lite 的最新 Release 更新");
+                                ui.label(
+                                    RichText::new(preview).size(11.5).color(TEXT_SECONDARY),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.add(small_btn("稍后")).clicked() {
+                                    self.update_dismissed = true;
+                                }
+                                if ui.add(small_btn("查看详情")).clicked() {
+                                    open_url_in_browser(&info.html_url);
+                                }
+                                if info.asset_url.is_some() {
+                                    let upd_btn = egui::Button::new(
+                                        RichText::new("立即下载并更新")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(Color32::BLACK),
+                                    )
+                                    .fill(INFO_BLUE)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(112.0, 28.0));
+                                    if ui.add(upd_btn).clicked() {
+                                        self.update_status = UpdateStatus::Downloading {
+                                            version: info.version.clone(),
+                                            downloaded: 0,
+                                            total: info.asset_size,
+                                        };
+                                        self.update_rx = Some(spawn_download_and_apply_thread(
+                                            ctx.clone(),
+                                            info.clone(),
+                                        ));
+                                    }
+                                }
+                            });
+                        });
+                    });
+            }
+            UpdateStatus::Downloading {
+                version,
+                downloaded,
+                total,
+            } => {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(0x13, 0x22, 0x33))
+                    .stroke(Stroke::new(1.0_f32, INFO_BLUE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        let mb_done = downloaded as f32 / (1024.0 * 1024.0);
+                        let label = match total {
+                            Some(t) if t > 0 => format!(
+                                "正在下载 v{}：{:.2} / {:.2} MB ({}%)",
+                                version,
+                                mb_done,
+                                t as f32 / (1024.0 * 1024.0),
+                                (downloaded * 100 / t).min(100)
+                            ),
+                            _ => format!("正在下载 v{}：{:.2} MB...", version, mb_done),
+                        };
+                        ui.label(RichText::new(label).size(12.5).color(INFO_BLUE));
+                        if let Some(t) = total {
+                            if t > 0 {
+                                ui.add_space(4.0);
+                                let frac = (downloaded as f32 / t as f32).clamp(0.0, 1.0);
+                                ui.add(egui::ProgressBar::new(frac).fill(INFO_BLUE));
+                            }
+                        }
+                    });
+            }
+            UpdateStatus::Error(err) => {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(0x2B, 0x16, 0x16))
+                    .stroke(Stroke::new(1.0_f32, DANGER_RED))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("自动更新出错：{}", err))
+                                    .size(12.0)
+                                    .color(DANGER_RED),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.add(small_btn("关闭")).clicked() {
+                                    self.update_dismissed = true;
+                                }
+                                if ui.add(small_btn("打开 GitHub")).clicked() {
+                                    open_url_in_browser(RELEASES_PAGE_URL);
+                                }
+                            });
+                        });
+                    });
+            }
+            _ => {}
+        }
+    }
+
     fn draw_header_card(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let accent = self.accent();
+        let accent_dim = self.accent_dim();
+        let show_admin_btn = self.needs_admin || !self.denied_devices.is_empty();
+
         Self::card(ui, |ui| {
             ui.horizontal(|ui| {
                 // Brand badge
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(42.0, 42.0), egui::Sense::hover());
                 ui.painter()
-                    .rect_filled(rect, CornerRadius::same(10), RAZER_GREEN_DIM);
-                ui.painter()
-                    .rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.5_f32, RAZER_GREEN), egui::StrokeKind::Inside);
+                    .rect_filled(rect, CornerRadius::same(10), accent_dim);
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(10),
+                    Stroke::new(1.5_f32, accent),
+                    egui::StrokeKind::Inside,
+                );
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    "R",
+                    self.active_brand().badge_char(),
                     FontId::proportional(22.0),
-                    RAZER_GREEN,
+                    accent,
                 );
 
                 ui.add_space(10.0);
@@ -216,9 +467,9 @@ impl RazerLiteApp {
                     } else if self.needs_admin {
                         "需要管理员权限"
                     } else if self.busy {
-                        "正在检测雷蛇鼠标..."
+                        "正在检测无线鼠标..."
                     } else {
-                        "未检测到雷蛇鼠标"
+                        "未检测到兼容鼠标"
                     };
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(title).size(18.0).strong().color(TEXT_PRIMARY));
@@ -231,24 +482,52 @@ impl RazerLiteApp {
                             ("未连接", DANGER_RED)
                         } else if self.snapshot.as_ref().is_some_and(|s| s.sleeping) {
                             ("休眠中", WARN_AMBER)
+                        } else if self
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|s| s.battery_status.is_charging())
+                        {
+                            ("充电中", INFO_BLUE)
                         } else {
-                            ("在线 · 2.4G", RAZER_GREEN)
+                            let label = self
+                                .snapshot
+                                .as_ref()
+                                .map(|s| s.connection_label.as_str())
+                                .unwrap_or("2.4G");
+                            let txt = if label == "SLIPSTREAM 2.4G" {
+                                "在线 · SLIPSTREAM"
+                            } else if label == "USB 有线" {
+                                "在线 · USB 有线"
+                            } else {
+                                "在线 · 2.4G"
+                            };
+                            (txt, accent)
                         };
                         draw_pill(ui, pill_text, pill_color);
                     });
 
                     let meta = match &self.snapshot {
                         Some(s) => {
-                            let fw = if s.firmware.is_empty() { "--" } else { &s.firmware };
-                            let ser = if s.serial.is_empty() { "--" } else { &s.serial };
-                            format!("PID 0x{:04X}  ·  固件 {}  ·  S/N {}", s.pid, fw, ser)
+                            let fw = if s.firmware.is_empty() {
+                                "--"
+                            } else {
+                                &s.firmware
+                            };
+                            if s.serial.is_empty() {
+                                format!("VID 0x{:04X}  ·  PID 0x{:04X}  ·  固件 {}", s.vid, s.pid, fw)
+                            } else {
+                                format!(
+                                    "VID 0x{:04X}  ·  PID 0x{:04X}  ·  固件 {}  ·  {}",
+                                    s.vid, s.pid, fw, s.serial
+                                )
+                            }
                         }
                         None if self.needs_admin => {
-                            "已检测到雷蛇鼠标，但 Windows 限制普通权限进程读写鼠标 HID 控制接口"
+                            "检测到雷蛇鼠标，但 Windows 限制普通权限进程读写其 HID 控制接口"
                                 .to_string()
                         }
-                        None if self.busy => "正在扫描 USB HID 接口...".to_string(),
-                        None => "请确认 2.4GHz 接收器已插入 USB 接口".to_string(),
+                        None if self.busy => "正在扫描 Razer 与 Corsair HID 接口...".to_string(),
+                        None => "请确认 2.4GHz 接收器已插入 USB 接口或使用数据线连接".to_string(),
                     };
                     ui.label(RichText::new(meta).size(12.0).color(TEXT_SECONDARY));
                 });
@@ -266,16 +545,21 @@ impl RazerLiteApp {
                         self.worker.send(WorkerCmd::RefreshAll);
                     }
 
-                    if self.needs_admin {
+                    if show_admin_btn {
+                        let elev_label = if self.needs_admin {
+                            "以管理员身份重启"
+                        } else {
+                            "提权管理雷蛇"
+                        };
                         let elev_btn = egui::Button::new(
-                            RichText::new("以管理员身份重启")
-                                .size(13.0)
+                            RichText::new(elev_label)
+                                .size(12.5)
                                 .strong()
                                 .color(Color32::BLACK),
                         )
-                        .fill(RAZER_GREEN)
+                        .fill(if self.needs_admin { accent } else { WARN_AMBER })
                         .corner_radius(CornerRadius::same(7))
-                        .min_size(Vec2::new(132.0, 32.0));
+                        .min_size(Vec2::new(112.0, 32.0));
                         if ui.add(elev_btn).clicked() {
                             match relaunch_as_admin() {
                                 Ok(()) => {
@@ -293,18 +577,63 @@ impl RazerLiteApp {
                 });
             });
 
+            // Multi-device switcher when more than 1 mouse is accessible
+            if self.available_devices.len() > 1 {
+                ui.add_space(10.0);
+                let active_id = self
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.device_id.as_str())
+                    .unwrap_or("");
+                let mut switch_to: Option<String> = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("已连接设备：").size(12.0).color(TEXT_SECONDARY));
+                    for dev in &self.available_devices {
+                        let selected = dev.device_id == active_id;
+                        let (r, g, b) = dev.brand.accent_rgb();
+                        let c = Color32::from_rgb(r, g, b);
+                        let btn = egui::Button::new(
+                            RichText::new(format!("{} {}", dev.brand.badge_char(), dev.name))
+                                .size(12.0)
+                                .color(if selected { Color32::BLACK } else { TEXT_PRIMARY }),
+                        )
+                        .fill(if selected { c } else { BG_ELEVATED })
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(0.0, 24.0));
+                        if ui.add(btn).clicked() && !selected {
+                            switch_to = Some(dev.device_id.clone());
+                        }
+                    }
+                });
+                if let Some(id) = switch_to {
+                    self.worker.send(WorkerCmd::SelectDevice(id));
+                }
+            }
+
             // Battery bar
             if let Some(pct) = self.snapshot.as_ref().and_then(|s| s.battery_pct) {
+                let status = self
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.battery_status)
+                    .unwrap_or_default();
                 ui.add_space(14.0);
-                let bat_color = if pct > 50 {
-                    RAZER_GREEN
+                let bat_color = if status.is_charging() {
+                    INFO_BLUE
+                } else if pct > 50 {
+                    accent
                 } else if pct >= 20 {
                     WARN_AMBER
                 } else {
                     DANGER_RED
                 };
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("电池电量").size(12.5).color(TEXT_SECONDARY));
+                    let lbl = if status.label_zh().is_empty() {
+                        "电池电量".to_string()
+                    } else {
+                        format!("电池电量 · {}", status.label_zh())
+                    };
+                    ui.label(RichText::new(lbl).size(12.5).color(TEXT_SECONDARY));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!("{}%", pct))
@@ -329,21 +658,38 @@ impl RazerLiteApp {
     }
 
     fn draw_dpi_card(&mut self, ui: &mut egui::Ui) {
+        let accent = self.accent();
+        let accent_dim = self.accent_dim();
         let max_dpi = self.max_dpi();
+        let max_stages = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.capabilities.max_dpi_stages)
+            .unwrap_or(MAX_DPI_STAGES);
+        let dpi_step = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.capabilities.dpi_step as f64)
+            .unwrap_or(50.0);
         let dirty = self.is_dpi_dirty();
         let hw_current = self.snapshot.as_ref().and_then(|s| s.current_dpi);
 
         Self::card(ui, |ui| {
+            let title = if max_stages > 1 {
+                "DPI 档位管理"
+            } else {
+                "DPI 灵敏度"
+            };
             ui.horizontal(|ui| {
-                ui.label(RichText::new("DPI 档位管理").size(15.0).strong().color(TEXT_PRIMARY));
+                ui.label(RichText::new(title).size(15.0).strong().color(TEXT_PRIMARY));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(cur) = hw_current {
-                        let txt = if cur.is_linked() {
-                            format!("当前 {} DPI", cur.x)
-                        } else {
-                            format!("当前 {}×{} DPI", cur.x, cur.y)
-                        };
-                        ui.label(RichText::new(txt).size(15.0).strong().color(RAZER_GREEN));
+                        ui.label(
+                            RichText::new(format!("当前 {}", format_dpi(cur)))
+                                .size(15.0)
+                                .strong()
+                                .color(accent),
+                        );
                     }
                 });
             });
@@ -351,7 +697,7 @@ impl RazerLiteApp {
 
             if self.draft_stages.is_none() {
                 ui.label(
-                    RichText::new("暂未读取到板载 DPI 档位，请唤醒鼠标后点击右上角“刷新”。")
+                    RichText::new("暂未读取到 DPI 信息，请唤醒鼠标后点击右上角“刷新”。")
                         .size(13.0)
                         .color(TEXT_SECONDARY),
                 );
@@ -366,140 +712,139 @@ impl RazerLiteApp {
                 let count = draft.stages.len();
                 let active_1based = draft.active_stage;
 
-                // Stage count toolbar
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("板载档位数：{}/{}", count, MAX_DPI_STAGES))
-                            .size(12.5)
-                            .color(TEXT_SECONDARY),
-                    );
-                    if ui
-                        .add_enabled(count < MAX_DPI_STAGES, small_btn("＋ 新增档位"))
-                        .clicked()
-                    {
-                        add_stage = true;
-                    }
-                    if ui
-                        .add_enabled(count > 1, small_btn("－ 删除选中档"))
-                        .clicked()
-                    {
-                        remove_stage = true;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let is_sel_active = self.selected_stage + 1 == active_1based as usize;
-                        if !is_sel_active && ui.add(small_btn("设为当前激活档")).clicked() {
-                            set_active_now = true;
+                if max_stages > 1 {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("板载档位数：{}/{}", count, max_stages))
+                                .size(12.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                        if ui
+                            .add_enabled(count < max_stages, small_btn("＋ 新增档位"))
+                            .clicked()
+                        {
+                            add_stage = true;
+                        }
+                        if ui
+                            .add_enabled(count > 1, small_btn("－ 删除选中档"))
+                            .clicked()
+                        {
+                            remove_stage = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let is_sel_active = self.selected_stage + 1 == active_1based as usize;
+                            if !is_sel_active && ui.add(small_btn("设为当前激活档")).clicked() {
+                                set_active_now = true;
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.0);
+
+                    let gap = 8.0;
+                    let total_w = ui.available_width();
+                    let card_w = ((total_w - gap * (count.saturating_sub(1) as f32)) / count as f32)
+                        .max(72.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for i in 0..count {
+                            let p = draft.stages[i];
+                            let is_selected = i == self.selected_stage;
+                            let is_active = (i + 1) == active_1based as usize;
+
+                            let fill = if is_active {
+                                accent_dim
+                            } else if is_selected {
+                                Color32::from_rgb(0x21, 0x29, 0x34)
+                            } else {
+                                BG_ELEVATED
+                            };
+                            let stroke = if is_active {
+                                Stroke::new(1.8_f32, accent)
+                            } else if is_selected {
+                                Stroke::new(1.5_f32, Color32::from_rgb(0x64, 0x74, 0x8B))
+                            } else {
+                                Stroke::new(1.0_f32, BORDER_SUBTLE)
+                            };
+
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(card_w, 60.0), egui::Sense::click());
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(8), fill);
+                            ui.painter().rect_stroke(
+                                rect,
+                                CornerRadius::same(8),
+                                stroke,
+                                egui::StrokeKind::Inside,
+                            );
+
+                            let label_top = if is_active {
+                                format!("档 {} · 激活", i + 1)
+                            } else {
+                                format!("档 {}", i + 1)
+                            };
+                            ui.painter().text(
+                                egui::pos2(rect.center().x, rect.min.y + 19.0),
+                                egui::Align2::CENTER_CENTER,
+                                label_top,
+                                FontId::proportional(11.5),
+                                if is_active { accent } else { TEXT_SECONDARY },
+                            );
+
+                            let val_text = if p.is_linked() {
+                                format!("{}", p.x)
+                            } else {
+                                format!("{}/{}", p.x, p.y)
+                            };
+                            ui.painter().text(
+                                egui::pos2(rect.center().x, rect.min.y + 41.0),
+                                egui::Align2::CENTER_CENTER,
+                                val_text,
+                                FontId::proportional(16.0),
+                                TEXT_PRIMARY,
+                            );
+
+                            if resp.clicked() {
+                                self.selected_stage = i;
+                                self.split_xy = !p.is_linked();
+                            }
+                            if resp.double_clicked() {
+                                self.selected_stage = i;
+                                draft.active_stage = (i + 1) as u8;
+                                self.split_xy = !p.is_linked();
+                            }
                         }
                     });
-                });
 
-                ui.add_space(8.0);
+                    ui.add_space(12.0);
 
-                // Horizontal stage cards
-                let gap = 8.0;
-                let total_w = ui.available_width();
-                let card_w = ((total_w - gap * (count.saturating_sub(1) as f32)) / count as f32)
-                    .max(72.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for i in 0..count {
-                        let p = draft.stages[i];
-                        let is_selected = i == self.selected_stage;
-                        let is_active = (i + 1) == active_1based as usize;
-
-                        let fill = if is_active {
-                            RAZER_GREEN_DIM
-                        } else if is_selected {
-                            Color32::from_rgb(0x21, 0x29, 0x34)
-                        } else {
-                            BG_ELEVATED
-                        };
-                        let stroke = if is_active {
-                            Stroke::new(1.8_f32, RAZER_GREEN)
-                        } else if is_selected {
-                            Stroke::new(1.5_f32, Color32::from_rgb(0x64, 0x74, 0x8B))
-                        } else {
-                            Stroke::new(1.0_f32, BORDER_SUBTLE)
-                        };
-
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(card_w, 60.0), egui::Sense::click());
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(8), fill);
-                        ui.painter().rect_stroke(
-                            rect,
-                            CornerRadius::same(8),
-                            stroke,
-                            egui::StrokeKind::Inside,
-                        );
-
-                        let label_top = if is_active {
-                            format!("档 {} · 激活", i + 1)
-                        } else {
-                            format!("档 {}", i + 1)
-                        };
-                        ui.painter().text(
-                            egui::pos2(rect.center().x, rect.min.y + 19.0),
-                            egui::Align2::CENTER_CENTER,
-                            label_top,
-                            FontId::proportional(11.5),
-                            if is_active { RAZER_GREEN } else { TEXT_SECONDARY },
-                        );
-
-                        let val_text = if p.is_linked() {
-                            format!("{}", p.x)
-                        } else {
-                            format!("{}/{}", p.x, p.y)
-                        };
-                        ui.painter().text(
-                            egui::pos2(rect.center().x, rect.min.y + 41.0),
-                            egui::Align2::CENTER_CENTER,
-                            val_text,
-                            FontId::proportional(16.0),
-                            TEXT_PRIMARY,
-                        );
-
-                        if resp.clicked() {
-                            self.selected_stage = i;
-                            self.split_xy = !p.is_linked();
+                    if add_stage && draft.stages.len() < max_stages {
+                        let base = draft
+                            .stages
+                            .last()
+                            .copied()
+                            .unwrap_or(DpiPair::uniform(1600));
+                        let next_val = (base.x + 400).min(max_dpi);
+                        draft.stages.push(DpiPair::uniform(next_val));
+                        self.selected_stage = draft.stages.len() - 1;
+                        self.split_xy = false;
+                    }
+                    if remove_stage && draft.stages.len() > 1 {
+                        let rm = self.selected_stage.min(draft.stages.len() - 1);
+                        draft.stages.remove(rm);
+                        let new_len = draft.stages.len();
+                        if self.selected_stage >= new_len {
+                            self.selected_stage = new_len - 1;
                         }
-                        if resp.double_clicked() {
-                            self.selected_stage = i;
-                            draft.active_stage = (i + 1) as u8;
-                            self.split_xy = !p.is_linked();
+                        if draft.active_stage as usize > new_len {
+                            draft.active_stage = new_len as u8;
                         }
                     }
-                });
-
-                ui.add_space(12.0);
-
-                if add_stage && draft.stages.len() < MAX_DPI_STAGES {
-                    let base = draft
-                        .stages
-                        .last()
-                        .copied()
-                        .unwrap_or(DpiPair::uniform(1600));
-                    let next_val = (base.x + 400).min(max_dpi);
-                    draft.stages.push(DpiPair::uniform(next_val));
-                    self.selected_stage = draft.stages.len() - 1;
-                    self.split_xy = false;
-                }
-                if remove_stage && draft.stages.len() > 1 {
-                    let rm = self.selected_stage.min(draft.stages.len() - 1);
-                    draft.stages.remove(rm);
-                    let new_len = draft.stages.len();
-                    if self.selected_stage >= new_len {
-                        self.selected_stage = new_len - 1;
-                    }
-                    if draft.active_stage as usize > new_len {
-                        draft.active_stage = new_len as u8;
+                    if set_active_now {
+                        draft.active_stage = (self.selected_stage + 1) as u8;
                     }
                 }
-                if set_active_now {
-                    draft.active_stage = (self.selected_stage + 1) as u8;
-                }
 
-                // Selected stage editor
                 let sel = self.selected_stage.min(draft.stages.len() - 1);
                 let mut pair = draft.stages[sel];
 
@@ -509,12 +854,12 @@ impl RazerLiteApp {
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("编辑 档位 {}", sel + 1))
-                                    .size(13.0)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            );
+                            let hdr = if max_stages > 1 {
+                                format!("编辑 档位 {}", sel + 1)
+                            } else {
+                                "单档 DPI 调节（M75 AIR 等无 DPI 切换键机型）".to_string()
+                            };
+                            ui.label(RichText::new(hdr).size(13.0).strong().color(TEXT_PRIMARY));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui.checkbox(&mut self.split_xy, "X/Y 轴独立调节").changed()
                                     && !self.split_xy
@@ -533,13 +878,13 @@ impl RazerLiteApp {
                                     (ui.available_width() - 115.0).max(120.0);
                                 let sl = ui.add(
                                     egui::Slider::new(&mut v, MIN_DPI..=max_dpi)
-                                        .step_by(50.0)
+                                        .step_by(dpi_step)
                                         .show_value(false),
                                 );
                                 let dv = ui.add(
                                     egui::DragValue::new(&mut v)
                                         .range(MIN_DPI..=max_dpi)
-                                        .speed(50.0),
+                                        .speed(dpi_step),
                                 );
                                 if sl.changed() || dv.changed() {
                                     pair = DpiPair::uniform(v);
@@ -552,13 +897,13 @@ impl RazerLiteApp {
                                     (ui.available_width() - 115.0).max(120.0);
                                 ui.add(
                                     egui::Slider::new(&mut pair.x, MIN_DPI..=max_dpi)
-                                        .step_by(50.0)
+                                        .step_by(dpi_step)
                                         .show_value(false),
                                 );
                                 ui.add(
                                     egui::DragValue::new(&mut pair.x)
                                         .range(MIN_DPI..=max_dpi)
-                                        .speed(50.0),
+                                        .speed(dpi_step),
                                 );
                             });
                             ui.horizontal(|ui| {
@@ -567,13 +912,13 @@ impl RazerLiteApp {
                                     (ui.available_width() - 115.0).max(120.0);
                                 ui.add(
                                     egui::Slider::new(&mut pair.y, MIN_DPI..=max_dpi)
-                                        .step_by(50.0)
+                                        .step_by(dpi_step)
                                         .show_value(false),
                                 );
                                 ui.add(
                                     egui::DragValue::new(&mut pair.y)
                                         .range(MIN_DPI..=max_dpi)
-                                        .speed(50.0),
+                                        .speed(dpi_step),
                                 );
                             });
                         }
@@ -595,7 +940,7 @@ impl RazerLiteApp {
                                         },
                                     ),
                                 )
-                                .fill(if active_preset { RAZER_GREEN } else { BG_CARD })
+                                .fill(if active_preset { accent } else { BG_CARD })
                                 .corner_radius(CornerRadius::same(5))
                                 .min_size(Vec2::new(48.0, 24.0));
                                 if ui.add(btn).clicked() {
@@ -609,23 +954,27 @@ impl RazerLiteApp {
                 draft.stages[sel] = pair;
             }
 
-            // Unsaved changes bar
             if dirty {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("● 有未保存的 DPI 修改（提示：双击档位可切换激活档）")
-                            .size(12.5)
-                            .color(WARN_AMBER),
-                    );
+                    let hint = if max_stages > 1 {
+                        "● 有未保存的 DPI 修改（提示：双击档位可切换激活档）"
+                    } else {
+                        "● 有未保存的 DPI 修改"
+                    };
+                    ui.label(RichText::new(hint).size(12.5).color(WARN_AMBER));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let apply_btn = egui::Button::new(
-                            RichText::new("写入板载内存")
-                                .size(13.0)
-                                .strong()
-                                .color(Color32::BLACK),
+                            RichText::new(if max_stages > 1 {
+                                "写入板载内存"
+                            } else {
+                                "写入鼠标"
+                            })
+                            .size(13.0)
+                            .strong()
+                            .color(Color32::BLACK),
                         )
-                        .fill(RAZER_GREEN)
+                        .fill(accent)
                         .corner_radius(CornerRadius::same(7))
                         .min_size(Vec2::new(112.0, 30.0));
                         if ui.add_enabled(!self.busy, apply_btn).clicked() {
@@ -650,10 +999,23 @@ impl RazerLiteApp {
     }
 
     fn draw_polling_rate_card(&mut self, ui: &mut egui::Ui) {
-        let current = self.snapshot.as_ref().and_then(|s| s.polling_rate);
+        let accent = self.accent();
+        let accent_dim = self.accent_dim();
+        let current = self.snapshot.as_ref().and_then(|s| s.polling_hz);
+        let rates = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.capabilities.supported_polling_rates.clone())
+            .unwrap_or_else(|| vec![125, 500, 1000]);
+
         Self::card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("回报率（轮询率）").size(15.0).strong().color(TEXT_PRIMARY));
+                ui.label(
+                    RichText::new("回报率（轮询率）")
+                        .size(15.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new("点击立即写入")
@@ -664,20 +1026,19 @@ impl RazerLiteApp {
             });
             ui.add_space(10.0);
 
-            let gap = 10.0;
-            let btn_w = ((ui.available_width() - gap * 2.0) / 3.0).max(90.0);
-            ui.horizontal(|ui| {
+            let gap = 8.0;
+            let count = rates.len().max(1);
+            let btn_w = ((ui.available_width() - gap * (count.saturating_sub(1) as f32))
+                / count as f32)
+                .max(76.0);
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                for rate in PollingRate::ALL {
-                    let selected = current == Some(rate);
-                    let sub = match rate {
-                        PollingRate::Hz125 => "省电 · 8 ms",
-                        PollingRate::Hz500 => "均衡 · 2 ms",
-                        PollingRate::Hz1000 => "电竞 · 1 ms",
-                    };
-                    let fill = if selected { RAZER_GREEN_DIM } else { BG_ELEVATED };
+                for hz in rates {
+                    let selected = current == Some(hz);
+                    let sub = polling_latency_label(hz);
+                    let fill = if selected { accent_dim } else { BG_ELEVATED };
                     let stroke = if selected {
-                        Stroke::new(1.8_f32, RAZER_GREEN)
+                        Stroke::new(1.8_f32, accent)
                     } else {
                         Stroke::new(1.0_f32, BORDER_SUBTLE)
                     };
@@ -698,19 +1059,19 @@ impl RazerLiteApp {
                     ui.painter().text(
                         egui::pos2(rect.center().x, rect.min.y + 20.0),
                         egui::Align2::CENTER_CENTER,
-                        format!("{} Hz", rate.hz()),
-                        FontId::proportional(15.5),
-                        if selected { RAZER_GREEN } else { TEXT_PRIMARY },
+                        format!("{} Hz", hz),
+                        FontId::proportional(15.0),
+                        if selected { accent } else { TEXT_PRIMARY },
                     );
                     ui.painter().text(
                         egui::pos2(rect.center().x, rect.min.y + 39.0),
                         egui::Align2::CENTER_CENTER,
                         sub,
-                        FontId::proportional(11.5),
+                        FontId::proportional(11.0),
                         TEXT_SECONDARY,
                     );
                     if resp.clicked() && !selected {
-                        self.worker.send(WorkerCmd::SetPollingRate(rate));
+                        self.worker.send(WorkerCmd::SetPollingHz(hz));
                     }
                 }
             });
@@ -718,112 +1079,172 @@ impl RazerLiteApp {
     }
 
     fn draw_power_card(&mut self, ui: &mut egui::Ui) {
-        let hw_idle_secs = self.snapshot.as_ref().and_then(|s| s.idle_secs);
-        let hw_low_bat_pct = self
-            .snapshot
+        let accent = self.accent();
+        let accent_dim = self.accent_dim();
+        let caps = self.snapshot.as_ref().map(|s| s.capabilities.clone());
+        let supports_idle = caps.as_ref().map(|c| c.supports_idle).unwrap_or(true);
+        let min_idle = caps.as_ref().map(|c| c.min_idle_min).unwrap_or(1);
+        let max_idle = caps.as_ref().map(|c| c.max_idle_min).unwrap_or(15);
+        let supports_low_bat = caps
             .as_ref()
-            .and_then(|s| s.low_battery_raw)
-            .map(low_bat_raw_to_pct);
+            .map(|c| c.supports_low_bat_threshold)
+            .unwrap_or(true);
+        let supports_angle_snap = caps
+            .as_ref()
+            .map(|c| c.supports_angle_snap)
+            .unwrap_or(false);
+
+        let hw_idle_secs = self.snapshot.as_ref().and_then(|s| s.idle_secs);
+        let hw_low_bat_pct = self.snapshot.as_ref().and_then(|s| s.low_battery_pct);
+        let hw_angle_snap = self.snapshot.as_ref().and_then(|s| s.angle_snap);
 
         Self::card(ui, |ui| {
-            ui.label(RichText::new("电源与节能").size(15.0).strong().color(TEXT_PRIMARY));
+            ui.label(
+                RichText::new("电源与传感器")
+                    .size(15.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
             ui.add_space(10.0);
 
-            // Idle sleep timeout
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("自动休眠时间").size(13.0).color(TEXT_SECONDARY));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let cur = hw_idle_secs
-                        .map(|s| format!("当前 {} 分钟", (s + 30) / 60))
-                        .unwrap_or_else(|| "当前 --".to_string());
-                    ui.label(RichText::new(cur).size(12.0).color(TEXT_SECONDARY));
+            if supports_idle {
+                self.draft_idle_min = self.draft_idle_min.clamp(min_idle, max_idle);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("自动休眠时间").size(13.0).color(TEXT_SECONDARY));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let cur = hw_idle_secs
+                            .map(|s| format!("当前 {} 分钟", (s + 30) / 60))
+                            .unwrap_or_else(|| "当前 --".to_string());
+                        ui.label(RichText::new(cur).size(12.0).color(TEXT_SECONDARY));
+                    });
                 });
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().slider_width = (ui.available_width() - 180.0).max(120.0);
-                ui.add(egui::Slider::new(&mut self.draft_idle_min, 1..=15).suffix(" 分钟"));
-                let apply_btn = egui::Button::new(
-                    RichText::new("应用").size(12.5).color(Color32::BLACK),
-                )
-                .fill(RAZER_GREEN)
-                .corner_radius(CornerRadius::same(6))
-                .min_size(Vec2::new(60.0, 26.0));
-                if ui
-                    .add_enabled(self.connected && !self.busy, apply_btn)
-                    .clicked()
-                {
-                    self.worker
-                        .send(WorkerCmd::SetIdleSecs(self.draft_idle_min * 60));
-                }
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                for &m in IDLE_PRESETS_MIN {
-                    let active = self.draft_idle_min == m;
-                    let btn = egui::Button::new(
-                        RichText::new(format!("{}分", m)).size(12.0).color(if active {
-                            RAZER_GREEN
-                        } else {
-                            TEXT_PRIMARY
-                        }),
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().slider_width = (ui.available_width() - 180.0).max(120.0);
+                    ui.add(
+                        egui::Slider::new(&mut self.draft_idle_min, min_idle..=max_idle)
+                            .suffix(" 分钟"),
+                    );
+                    let apply_btn = egui::Button::new(
+                        RichText::new("应用").size(12.5).color(Color32::BLACK),
                     )
-                    .fill(if active { RAZER_GREEN_DIM } else { BG_ELEVATED })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if active { RAZER_GREEN } else { BORDER_SUBTLE },
-                    ))
-                    .corner_radius(CornerRadius::same(5))
-                    .min_size(Vec2::new(48.0, 24.0));
-                    if ui.add(btn).clicked() {
-                        self.draft_idle_min = m;
-                    }
-                }
-            });
-
-            ui.add_space(14.0);
-            ui.separator();
-            ui.add_space(10.0);
-
-            // Low battery warning threshold
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("低电量提醒阈值").size(13.0).color(TEXT_SECONDARY));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let txt = hw_low_bat_pct
-                        .map(|p| format!("当前 {}%", p))
-                        .unwrap_or_else(|| "当前 --".to_string());
-                    ui.label(RichText::new(txt).size(12.0).color(TEXT_SECONDARY));
-                });
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                for &pct in LOW_BAT_PRESETS {
-                    let selected = hw_low_bat_pct
-                        .map(|cur| (cur as i16 - pct as i16).abs() <= 2)
-                        .unwrap_or(false);
-                    let btn = egui::Button::new(
-                        RichText::new(format!("{}%", pct)).size(12.5).color(if selected {
-                            RAZER_GREEN
-                        } else {
-                            TEXT_PRIMARY
-                        }),
-                    )
-                    .fill(if selected { RAZER_GREEN_DIM } else { BG_ELEVATED })
-                    .stroke(Stroke::new(
-                        if selected { 1.6_f32 } else { 1.0_f32 },
-                        if selected { RAZER_GREEN } else { BORDER_SUBTLE },
-                    ))
+                    .fill(accent)
                     .corner_radius(CornerRadius::same(6))
-                    .min_size(Vec2::new(56.0, 28.0));
+                    .min_size(Vec2::new(60.0, 26.0));
                     if ui
-                        .add_enabled(self.connected && !self.busy, btn)
+                        .add_enabled(self.connected && !self.busy, apply_btn)
                         .clicked()
-                        && !selected
                     {
-                        self.worker.send(WorkerCmd::SetLowBatteryPct(pct));
+                        self.worker
+                            .send(WorkerCmd::SetIdleSecs(self.draft_idle_min * 60));
                     }
+                });
+                ui.add_space(4.0);
+                let presets = if max_idle > 15 {
+                    IDLE_PRESETS_MIN_CORSAIR
+                } else {
+                    IDLE_PRESETS_MIN_RAZER
+                };
+                ui.horizontal_wrapped(|ui| {
+                    for &m in presets {
+                        if m < min_idle || m > max_idle {
+                            continue;
+                        }
+                        let active = self.draft_idle_min == m;
+                        let btn = egui::Button::new(
+                            RichText::new(format!("{}分", m)).size(12.0).color(if active {
+                                accent
+                            } else {
+                                TEXT_PRIMARY
+                            }),
+                        )
+                        .fill(if active { accent_dim } else { BG_ELEVATED })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if active { accent } else { BORDER_SUBTLE },
+                        ))
+                        .corner_radius(CornerRadius::same(5))
+                        .min_size(Vec2::new(48.0, 24.0));
+                        if ui.add(btn).clicked() {
+                            self.draft_idle_min = m;
+                        }
+                    }
+                });
+            }
+
+            if supports_low_bat {
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("低电量提醒阈值")
+                            .size(13.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let txt = hw_low_bat_pct
+                            .map(|p| format!("当前 {}%", p))
+                            .unwrap_or_else(|| "当前 --".to_string());
+                        ui.label(RichText::new(txt).size(12.0).color(TEXT_SECONDARY));
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    for &pct in LOW_BAT_PRESETS {
+                        let selected = hw_low_bat_pct
+                            .map(|cur| (cur as i16 - pct as i16).abs() <= 2)
+                            .unwrap_or(false);
+                        let btn = egui::Button::new(
+                            RichText::new(format!("{}%", pct)).size(12.5).color(if selected {
+                                accent
+                            } else {
+                                TEXT_PRIMARY
+                            }),
+                        )
+                        .fill(if selected { accent_dim } else { BG_ELEVATED })
+                        .stroke(Stroke::new(
+                            if selected { 1.6_f32 } else { 1.0_f32 },
+                            if selected { accent } else { BORDER_SUBTLE },
+                        ))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(56.0, 28.0));
+                        if ui
+                            .add_enabled(self.connected && !self.busy, btn)
+                            .clicked()
+                            && !selected
+                        {
+                            self.worker.send(WorkerCmd::SetLowBatteryPct(pct));
+                        }
+                    }
+                });
+            }
+
+            if supports_angle_snap {
+                if supports_idle {
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(10.0);
                 }
-            });
+                let mut enabled = hw_angle_snap.unwrap_or(false);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            self.connected && !self.busy,
+                            egui::Checkbox::new(&mut enabled, "直线修正（Angle Snapping）"),
+                        )
+                        .changed()
+                    {
+                        self.worker.send(WorkerCmd::SetAngleSnap(enabled));
+                    }
+                    ui.label(
+                        RichText::new("（FPS 玩家建议保持关闭）")
+                            .size(12.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                });
+            }
         });
     }
 
@@ -901,13 +1322,13 @@ impl RazerLiteApp {
     }
 }
 
-impl Drop for RazerLiteApp {
+impl Drop for MouseLiteApp {
     fn drop(&mut self) {
         self.tray.shutdown();
     }
 }
 
-impl RazerLiteApp {
+impl MouseLiteApp {
     fn ensure_main_hwnd(&self) {
         if self.main_hwnd.load(Ordering::SeqCst) == 0 {
             let wide: Vec<u16> = OsStr::new(WINDOW_TITLE)
@@ -922,12 +1343,23 @@ impl RazerLiteApp {
     }
 }
 
-impl eframe::App for RazerLiteApp {
+impl eframe::App for MouseLiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.ensure_main_hwnd();
         self.process_worker_events();
+        self.process_updater_events(ctx);
 
-        // Intercept window close button: hide to system tray instead of exiting.
+        // Keep brand accent synced smoothly with active mouse.
+        let accent = self.accent();
+        let accent_dim = self.accent_dim();
+        let mut visuals = ctx.style().visuals.clone();
+        visuals.selection.bg_fill = accent_dim;
+        visuals.selection.stroke = Stroke::new(1.0_f32, accent);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
+        visuals.widgets.active.bg_fill = accent_dim;
+        visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, accent);
+        ctx.set_visuals(visuals);
+
         if ctx.input(|i| i.viewport().close_requested()) {
             if !self.allow_exit.load(Ordering::SeqCst) && self.close_to_tray {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -939,7 +1371,7 @@ impl eframe::App for RazerLiteApp {
                 if !self.shown_tray_hint {
                     self.shown_tray_hint = true;
                     self.tray.handle().show_balloon(
-                        "Razer Lite 已最小化到托盘",
+                        "Mouse Lite 已最小化到托盘",
                         "鼠标电量会在右下角托盘持续更新，左键点击可恢复窗口。",
                     );
                 }
@@ -948,7 +1380,7 @@ impl eframe::App for RazerLiteApp {
             }
         }
 
-        // Bottom status bar
+        // Bottom status bar with version & auto-update button
         egui::TopBottomPanel::bottom("status_bar")
             .frame(
                 egui::Frame::NONE
@@ -961,22 +1393,35 @@ impl eframe::App for RazerLiteApp {
                     let color = if self.status_is_error {
                         DANGER_RED
                     } else if self.busy {
-                        RAZER_GREEN
+                        accent
                     } else {
                         TEXT_SECONDARY
                     };
                     ui.label(RichText::new(&self.status_message).size(12.0).color(color));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let mut auto_flag = self.auto_refresh_battery.load(Ordering::Relaxed);
+                        let checking = matches!(
+                            self.update_status,
+                            UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+                        );
+                        let upd_label = if matches!(self.update_status, UpdateStatus::Checking) {
+                            "检查中...".to_string()
+                        } else {
+                            format!("v{} · 检查更新", updater::CURRENT_VERSION)
+                        };
                         if ui
-                            .checkbox(&mut auto_flag, "每 60 秒自动刷新电量")
-                            .changed()
+                            .add_enabled(!checking, small_btn(&upd_label))
+                            .clicked()
                         {
+                            self.start_update_check(ctx, true);
+                        }
+                        ui.add_space(6.0);
+                        let mut auto_flag = self.auto_refresh_battery.load(Ordering::Relaxed);
+                        if ui.checkbox(&mut auto_flag, "60s 自动电量").changed() {
                             self.auto_refresh_battery
                                 .store(auto_flag, Ordering::Relaxed);
                         }
-                        ui.add_space(10.0);
-                        ui.checkbox(&mut self.close_to_tray, "关闭时隐藏到托盘");
+                        ui.add_space(6.0);
+                        ui.checkbox(&mut self.close_to_tray, "隐藏到托盘");
                     });
                 });
             });
@@ -993,6 +1438,7 @@ impl eframe::App for RazerLiteApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 12.0;
+                        self.draw_update_banner(ctx, ui);
                         self.draw_header_card(ctx, ui);
                         self.draw_dpi_card(ui);
                         self.draw_polling_rate_card(ui);
@@ -1004,7 +1450,6 @@ impl eframe::App for RazerLiteApp {
 }
 
 fn relaunch_as_admin() -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -1057,15 +1502,19 @@ fn apply_dark_theme(ctx: &egui::Context) {
     visuals.panel_fill = BG_APP;
     visuals.window_fill = BG_CARD;
     visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.selection.bg_fill = RAZER_GREEN_DIM;
-    visuals.selection.stroke = Stroke::new(1.0_f32, RAZER_GREEN);
+    let (r, g, b) = Brand::Razer.accent_rgb();
+    let (dr, dg, db) = Brand::Razer.accent_dim_rgb();
+    let accent = Color32::from_rgb(r, g, b);
+    let dim = Color32::from_rgb(dr, dg, db);
+    visuals.selection.bg_fill = dim;
+    visuals.selection.stroke = Stroke::new(1.0_f32, accent);
     visuals.widgets.inactive.bg_fill = BG_ELEVATED;
     visuals.widgets.inactive.weak_bg_fill = BG_ELEVATED;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x26, 0x2F, 0x3A);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, RAZER_GREEN);
-    visuals.widgets.active.bg_fill = RAZER_GREEN_DIM;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, RAZER_GREEN);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
+    visuals.widgets.active.bg_fill = dim;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, accent);
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     ctx.set_visuals(visuals);
 }

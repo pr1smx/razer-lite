@@ -6,7 +6,6 @@
 //! `HidD_GetFeature`.
 
 use std::ffi::OsString;
-use std::fmt;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStringExt;
 use std::ptr::{null, null_mut};
@@ -28,49 +27,26 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 
-use crate::protocol::{
+use super::protocol::{
     cmd_get_battery, cmd_get_dpi_stages, cmd_get_dpi_xy, cmd_get_firmware, cmd_get_idle_time,
     cmd_get_low_battery_threshold, cmd_get_polling_rate, cmd_get_serial, cmd_set_dpi_stages,
     cmd_set_dpi_xy, cmd_set_idle_time, cmd_set_low_battery_threshold, cmd_set_polling_rate,
-    device_display_name, lookup_device, parse_battery, parse_dpi_stages, parse_dpi_xy,
-    parse_firmware, parse_idle_time, parse_low_battery_threshold, parse_polling_rate, parse_serial,
-    DeviceSpec, DpiStages, MouseSnapshot, PollingRate, FEATURE_BUF_LEN, RAZER_VID, STATUS_BUSY,
-    STATUS_NEW, STATUS_NOT_SUPPORTED, STATUS_SUCCESS, STATUS_TIMEOUT,
+    device_display_name, lookup_device, low_bat_pct_to_raw, low_bat_raw_to_pct, parse_battery,
+    parse_dpi_stages, parse_dpi_xy, parse_firmware, parse_idle_time, parse_low_battery_threshold,
+    parse_polling_rate, parse_serial, DeviceSpec, PollingRate, FEATURE_BUF_LEN, RAZER_VID,
+    STATUS_BUSY, STATUS_NEW, STATUS_NOT_SUPPORTED, STATUS_SUCCESS, STATUS_TIMEOUT,
+};
+use crate::model::{
+    BatteryStatus, Brand, DeviceCapabilities, DpiStages, DriverError, MouseDriver, MouseSnapshot,
+    MAX_DPI_STAGES,
 };
 
 const ERROR_ACCESS_DENIED: u32 = 5;
 
 #[derive(Debug, Clone)]
-pub enum HidError {
-    NotFound,
-    PermissionDenied { device_name: String, pid: u16 },
-    Win32(u32),
-    DeviceSleeping,
-    DeviceRejected(u8),
-    InvalidResponse,
-}
-
-impl fmt::Display for HidError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotFound => write!(f, "未检测到兼容的雷蛇鼠标 2.4G 接收器"),
-            Self::PermissionDenied { device_name, pid } => write!(
-                f,
-                "已检测到 {} (PID 0x{:04X})，但缺少 HID 控制权限，请以管理员身份运行",
-                device_name, pid
-            ),
-            Self::Win32(code) => write!(f, "Windows HID 错误码: {}", code),
-            Self::DeviceSleeping => write!(f, "鼠标当前处于休眠或未唤醒状态"),
-            Self::DeviceRejected(s) => write!(f, "设备拒绝指令 (状态码 0x{:02X})", s),
-            Self::InvalidResponse => write!(f, "设备返回了无效响应"),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
 pub struct FoundRazerDevice {
+    pub device_id: String,
     pub path: Vec<u16>,
-    pub path_str: String,
     pub spec: DeviceSpec,
 }
 
@@ -80,7 +56,6 @@ pub struct ScanResult {
     pub denied_devices: Vec<DeviceSpec>,
 }
 
-/// Extract 4-hex-digit USB ID after a tag like `"vid_"` or `"pid_"` (lowercase input).
 fn parse_hex_tag(lower: &str, tag: &str) -> Option<u16> {
     let idx = lower.find(tag)?;
     let start = idx + tag.len();
@@ -88,7 +63,7 @@ fn parse_hex_tag(lower: &str, tag: &str) -> Option<u16> {
     u16::from_str_radix(hex, 16).ok()
 }
 
-fn open_feature_handle(path: &[u16]) -> Result<HANDLE, HidError> {
+fn open_feature_handle(path: &[u16]) -> Result<HANDLE, DriverError> {
     let handle = unsafe {
         CreateFileW(
             path.as_ptr(),
@@ -101,7 +76,15 @@ fn open_feature_handle(path: &[u16]) -> Result<HANDLE, HidError> {
         )
     };
     if handle == INVALID_HANDLE_VALUE || handle == 0 {
-        return Err(HidError::Win32(unsafe { GetLastError() }));
+        let code = unsafe { GetLastError() };
+        if code == ERROR_ACCESS_DENIED {
+            return Err(DriverError::PermissionDenied {
+                brand: Brand::Razer,
+                device_name: "Razer Mouse".to_string(),
+                pid: 0,
+            });
+        }
+        return Err(DriverError::Io(format!("Windows HID 错误码: {}", code)));
     }
     Ok(handle)
 }
@@ -173,7 +156,6 @@ pub fn scan_razer_devices() -> ScanResult {
         }
 
         let mut buf = vec![0u8; required as usize];
-        // SP_DEVICE_INTERFACE_DETAIL_DATA_W.cbSize is 8 on 64-bit Windows, 6 on 32-bit
         let cb_size: u32 = if size_of::<usize>() == 8 { 8 } else { 6 };
         buf[0..4].copy_from_slice(&cb_size.to_ne_bytes());
 
@@ -191,7 +173,6 @@ pub fn scan_razer_devices() -> ScanResult {
             continue;
         }
 
-        // UTF-16 path starts at byte offset 4
         let wide_bytes = &buf[4..];
         let mut wide: Vec<u16> = wide_bytes
             .chunks_exact(2)
@@ -208,11 +189,11 @@ pub fn scan_razer_devices() -> ScanResult {
         }
         let Some(pid) = pid else { continue };
 
-        wide.push(0); // null-terminated for CreateFileW
+        wide.push(0);
         let spec = lookup_device(pid);
         let handle = match open_feature_handle(&wide) {
             Ok(h) => h,
-            Err(HidError::Win32(ERROR_ACCESS_DENIED)) => {
+            Err(DriverError::PermissionDenied { .. }) => {
                 if !scan.denied_devices.iter().any(|d| d.pid == pid) {
                     scan.denied_devices.push(spec);
                 }
@@ -225,8 +206,8 @@ pub fn scan_razer_devices() -> ScanResult {
 
         if feat_len == Some(FEATURE_BUF_LEN as u16) {
             scan.devices.push(FoundRazerDevice {
+                device_id: format!("razer:{:04x}:{}", pid, lower),
                 path: wide,
-                path_str,
                 spec,
             });
         }
@@ -234,7 +215,6 @@ pub fn scan_razer_devices() -> ScanResult {
 
     unsafe { SetupDiDestroyDeviceInfoList(dev_info) };
 
-    // Prefer known devices first, then lower interface order.
     scan.devices.sort_by_key(|d| (!d.spec.known, d.spec.pid));
     scan.denied_devices.sort_by_key(|d| (!d.known, d.pid));
     scan
@@ -242,8 +222,11 @@ pub fn scan_razer_devices() -> ScanResult {
 
 pub struct RazerHidDevice {
     handle: HANDLE,
+    device_id: String,
     pub spec: DeviceSpec,
 }
+
+unsafe impl Send for RazerHidDevice {}
 
 impl Drop for RazerHidDevice {
     fn drop(&mut self) {
@@ -254,30 +237,23 @@ impl Drop for RazerHidDevice {
 }
 
 impl RazerHidDevice {
-    pub fn open(found: &FoundRazerDevice) -> Result<Self, HidError> {
-        let handle = open_feature_handle(&found.path)?;
+    pub fn open(found: &FoundRazerDevice) -> Result<Self, DriverError> {
+        let handle = open_feature_handle(&found.path).map_err(|e| match e {
+            DriverError::PermissionDenied { .. } => DriverError::PermissionDenied {
+                brand: Brand::Razer,
+                device_name: device_display_name(&found.spec),
+                pid: found.spec.pid,
+            },
+            other => other,
+        })?;
         Ok(Self {
             handle,
+            device_id: found.device_id.clone(),
             spec: found.spec,
         })
     }
 
-    pub fn open_first() -> Result<Self, HidError> {
-        let scan = scan_razer_devices();
-        if let Some(first) = scan.devices.first() {
-            return Self::open(first);
-        }
-        if let Some(denied) = scan.denied_devices.first() {
-            return Err(HidError::PermissionDenied {
-                device_name: device_display_name(denied),
-                pid: denied.pid,
-            });
-        }
-        Err(HidError::NotFound)
-    }
-
-    /// Send a 91-byte Feature Report and poll for the matching response.
-    pub fn transact(&self, req: &[u8; FEATURE_BUF_LEN]) -> Result<[u8; FEATURE_BUF_LEN], HidError> {
+    pub fn transact(&self, req: &[u8; FEATURE_BUF_LEN]) -> Result<[u8; FEATURE_BUF_LEN], DriverError> {
         let ok = unsafe {
             HidD_SetFeature(
                 self.handle,
@@ -286,7 +262,10 @@ impl RazerHidDevice {
             )
         };
         if ok == 0 {
-            return Err(HidError::Win32(unsafe { GetLastError() }));
+            return Err(DriverError::Io(format!(
+                "HidD_SetFeature 失败 (错误码 {})",
+                unsafe { GetLastError() }
+            )));
         }
 
         thread::sleep(Duration::from_millis(30));
@@ -304,7 +283,10 @@ impl RazerHidDevice {
                 )
             };
             if got == 0 {
-                return Err(HidError::Win32(unsafe { GetLastError() }));
+                return Err(DriverError::Io(format!(
+                    "HidD_GetFeature 失败 (错误码 {})",
+                    unsafe { GetLastError() }
+                )));
             }
 
             let status = resp[1];
@@ -321,28 +303,26 @@ impl RazerHidDevice {
                 continue;
             }
             if status == STATUS_TIMEOUT {
-                return Err(HidError::DeviceSleeping);
+                return Err(DriverError::DeviceSleeping);
             }
-            return Err(HidError::DeviceRejected(status));
+            return Err(DriverError::DeviceRejected(status));
         }
 
         if saw_mismatched_success {
-            Err(HidError::InvalidResponse)
+            Err(DriverError::InvalidResponse)
         } else {
-            Err(HidError::DeviceSleeping)
+            Err(DriverError::DeviceSleeping)
         }
     }
 
-    /// Execute a command using the device's configured `tx_id`, with fallback
-    /// to `0xFF` for unknown Razer devices when `0x04`/`0x05` is returned.
-    fn transact_with_fallback<F>(&self, build: F) -> Result<[u8; FEATURE_BUF_LEN], HidError>
+    fn transact_with_fallback<F>(&self, build: F) -> Result<[u8; FEATURE_BUF_LEN], DriverError>
     where
         F: Fn(u8) -> [u8; FEATURE_BUF_LEN],
     {
         let primary = build(self.spec.tx_id);
         match self.transact(&primary) {
             Ok(resp) => Ok(resp),
-            Err(HidError::DeviceSleeping) | Err(HidError::DeviceRejected(STATUS_NOT_SUPPORTED))
+            Err(DriverError::DeviceSleeping) | Err(DriverError::DeviceRejected(STATUS_NOT_SUPPORTED))
                 if !self.spec.known && self.spec.tx_id != 0xFF =>
             {
                 let fallback = build(0xFF);
@@ -351,11 +331,45 @@ impl RazerHidDevice {
             Err(e) => Err(e),
         }
     }
+}
 
-    pub fn read_snapshot(&self) -> MouseSnapshot {
-        let mut snap = MouseSnapshot::empty(&self.spec);
-        let mark_sleep = |e: &HidError, sleeping: &mut bool| {
-            if matches!(e, HidError::DeviceSleeping) {
+impl MouseDriver for RazerHidDevice {
+    fn brand(&self) -> Brand {
+        Brand::Razer
+    }
+
+    fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    fn read_snapshot(&self) -> MouseSnapshot {
+        let mut snap = MouseSnapshot {
+            brand: Brand::Razer,
+            device_id: self.device_id.clone(),
+            device_name: device_display_name(&self.spec),
+            vid: RAZER_VID,
+            pid: self.spec.pid,
+            connection_label: "2.4G".to_string(),
+            firmware: String::new(),
+            serial: String::new(),
+            battery_pct: None,
+            battery_status: BatteryStatus::Unknown,
+            polling_hz: None,
+            current_dpi: None,
+            dpi_stages: None,
+            idle_secs: None,
+            low_battery_pct: None,
+            angle_snap: None,
+            sleeping: false,
+            capabilities: DeviceCapabilities::razer_default(
+                self.spec.max_dpi,
+                self.spec.supports_idle,
+                self.spec.supports_low_bat,
+            ),
+        };
+
+        let mark_sleep = |e: &DriverError, sleeping: &mut bool| {
+            if matches!(e, DriverError::DeviceSleeping) {
                 *sleeping = true;
             }
         };
@@ -373,16 +387,16 @@ impl RazerHidDevice {
         if self.spec.supports_battery {
             match self.transact_with_fallback(cmd_get_battery) {
                 Ok(r) => {
-                    let (raw, pct) = parse_battery(&r);
-                    snap.battery_raw = Some(raw);
+                    let (_raw, pct) = parse_battery(&r);
                     snap.battery_pct = Some(pct);
+                    snap.battery_status = BatteryStatus::Discharging;
                 }
                 Err(e) => mark_sleep(&e, &mut snap.sleeping),
             }
         }
 
         match self.transact_with_fallback(cmd_get_polling_rate) {
-            Ok(r) => snap.polling_rate = parse_polling_rate(&r),
+            Ok(r) => snap.polling_hz = parse_polling_rate(&r).map(|p| p.hz()),
             Err(e) => mark_sleep(&e, &mut snap.sleeping),
         }
 
@@ -405,7 +419,7 @@ impl RazerHidDevice {
 
         if self.spec.supports_low_bat {
             match self.transact_with_fallback(cmd_get_low_battery_threshold) {
-                Ok(r) => snap.low_battery_raw = Some(parse_low_battery_threshold(&r)),
+                Ok(r) => snap.low_battery_pct = Some(low_bat_raw_to_pct(parse_low_battery_threshold(&r))),
                 Err(e) => mark_sleep(&e, &mut snap.sleeping),
             }
         }
@@ -413,13 +427,14 @@ impl RazerHidDevice {
         snap
     }
 
-    pub fn read_battery(&self) -> Result<(u8, u8), HidError> {
+    fn read_battery(&self) -> Result<(u8, BatteryStatus), DriverError> {
         let r = self.transact_with_fallback(cmd_get_battery)?;
-        Ok(parse_battery(&r))
+        let (_raw, pct) = parse_battery(&r);
+        Ok((pct, BatteryStatus::Discharging))
     }
 
-    pub fn set_dpi_stages(&self, stages: &DpiStages) -> Result<(), HidError> {
-        let norm = stages.normalized(self.spec.max_dpi);
+    fn set_dpi_stages(&self, stages: &DpiStages) -> Result<(), DriverError> {
+        let norm = stages.normalized(self.spec.max_dpi, MAX_DPI_STAGES);
         self.transact_with_fallback(|tx| cmd_set_dpi_stages(tx, &norm, self.spec.max_dpi))?;
         if let Some(active) = norm.active_pair() {
             self.transact_with_fallback(|tx| cmd_set_dpi_xy(tx, active, self.spec.max_dpi))?;
@@ -427,18 +442,24 @@ impl RazerHidDevice {
         Ok(())
     }
 
-    pub fn set_polling_rate(&self, rate: PollingRate) -> Result<(), HidError> {
+    fn set_polling_hz(&self, hz: u16) -> Result<(), DriverError> {
+        let rate = PollingRate::from_hz(hz).ok_or(DriverError::Unsupported)?;
         self.transact_with_fallback(|tx| cmd_set_polling_rate(tx, rate))?;
         Ok(())
     }
 
-    pub fn set_idle_time(&self, secs: u16) -> Result<(), HidError> {
+    fn set_idle_secs(&self, secs: u16) -> Result<(), DriverError> {
         self.transact_with_fallback(|tx| cmd_set_idle_time(tx, secs))?;
         Ok(())
     }
 
-    pub fn set_low_battery_threshold(&self, raw: u8) -> Result<(), HidError> {
+    fn set_low_battery_pct(&self, pct: u8) -> Result<(), DriverError> {
+        let raw = low_bat_pct_to_raw(pct);
         self.transact_with_fallback(|tx| cmd_set_low_battery_threshold(tx, raw))?;
         Ok(())
+    }
+
+    fn set_angle_snap(&self, _enabled: bool) -> Result<(), DriverError> {
+        Err(DriverError::Unsupported)
     }
 }
